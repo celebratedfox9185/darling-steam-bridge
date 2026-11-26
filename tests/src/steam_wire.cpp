@@ -38,15 +38,14 @@ int failures = 0;
 void testHeader()
 {
     using namespace DarlingSteam::Wire;
-    auto bytes = encodeHeader(Command::Call, 0x12345678, 0x1122334455667788ULL, 42);
-    CHECK(bytes.size() == 24);
+    auto bytes = encodeHeader(Command::Call, 0x12345678, 42);
+    CHECK(bytes.size() == 16);
     Header header{};
     CHECK(decodeHeader(bytes.data(), bytes.size(), header));
     CHECK(header.magic == Magic);
     CHECK(header.version == Version);
     CHECK(header.command == static_cast<uint16_t>(Command::Call));
     CHECK(header.sequence == 0x12345678u);
-    CHECK(header.token == 0x1122334455667788ULL);
     CHECK(header.size == 42u);
 
     bytes[0] ^= 0xff;
@@ -255,7 +254,7 @@ void testProtocolConstants()
     using namespace DarlingSteam::Wire;
     // The wire format is a compatibility boundary; changing these values
     // requires bumping Version.
-    CHECK(Version == 2);
+    CHECK(Version == 3);
     CHECK(static_cast<uint16_t>(Command::Ping) == 1);
     CHECK(static_cast<uint16_t>(Command::Call) == 3);
     CHECK(static_cast<uint16_t>(Command::CheckInterfaces) == 7);

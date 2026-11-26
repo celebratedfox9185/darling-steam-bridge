@@ -33,7 +33,7 @@ using Bytes = std::vector<uint8_t>;
 enum : uint32_t
 {
     Magic = 0x31574453, // "DSW1"
-    Version = 2,
+    Version = 3,
     MaxPayload = 16u * 1024u * 1024u,
     MaxBufferBytes = 64u * 1024u,
     MaxStringBytes = 16u * 1024u,
@@ -47,9 +47,7 @@ enum : uint32_t
     // The shim creates a fixed-size vtable for each remote interface.  Real
     // Steamworks interfaces are far smaller; the extra entries simply report
     // an error if an out-of-date game reaches past the implemented version.
-    VtableSlots = 128,
-
-    DefaultPort = 27105
+    VtableSlots = 128
 };
 
 enum class Command : uint16_t
@@ -62,9 +60,16 @@ enum class Command : uint16_t
     GetCallResult = 5,
     Shutdown = 6,
     CheckInterfaces = 7,
-    CallBuffers = 8
+    CallBuffers = 8,
+    InitGameServer = 9,
+    ShutdownGameServer = 10,
+    GameServerStatus = 11
 };
 
+// Transport: a stream AF_UNIX socket.  Access is controlled by filesystem
+// permissions on the socket (the helper creates it mode 0600), so no secret is
+// carried in the header.  Version 3 removed the token field used by version 2.
+//
 // Payload layouts (all scalars are little-endian):
 //   Ping            request: empty                 response: empty
 //   CreateInterface request: string version        response: u64 handle, u32 status
@@ -79,6 +84,12 @@ enum class Command : uint16_t
 //   Shutdown        request: empty                 response: empty
 //   CheckInterfaces request: u32 count, count strings
 //                   response: count u32 flags (1 = known, 0 = unknown)
+//   InitGameServer  request: u32 ip, u16 gamePort, u16 queryPort, u32 mode,
+//                            string version, string interfaceVersions
+//                   response: u32 result, u64 pipe, u64 user, string error
+//   ShutdownGameServer request/response: empty
+//   GameServerStatus request: empty
+//                   response: u8 secure, u64 steamId
 //   CallBuffers     request: u64 handle, u32 slot,
 //                            MaxIntegerArguments * u64,
 //                            MaxFloatArguments * u64 bit patterns,
@@ -103,7 +114,6 @@ struct Header
     uint16_t version;
     uint16_t command;
     uint32_t sequence;
-    uint64_t token;
     uint32_t size;
 };
 
@@ -153,7 +163,7 @@ private:
     bool m_valid;
 };
 
-Bytes encodeHeader(Command command, uint32_t sequence, uint64_t token, uint32_t payloadSize);
+Bytes encodeHeader(Command command, uint32_t sequence, uint32_t payloadSize);
 bool decodeHeader(const uint8_t *data, size_t size, Header &header);
 
 // Helpers for the common call payload.  They keep the integer and FP argument

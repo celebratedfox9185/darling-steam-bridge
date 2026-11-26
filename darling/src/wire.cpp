@@ -191,15 +191,14 @@ bool Decoder::getBlob(void *data, size_t size)
     return take(data, size);
 }
 
-Bytes encodeHeader(Command command, uint32_t sequence, uint64_t token, uint32_t payloadSize)
+Bytes encodeHeader(Command command, uint32_t sequence, uint32_t payloadSize)
 {
     Bytes bytes;
-    bytes.reserve(24);
+    bytes.reserve(16);
     appendU32(bytes, Magic);
     appendU16(bytes, Version);
     appendU16(bytes, static_cast<uint16_t>(command));
     appendU32(bytes, sequence);
-    appendU64(bytes, token);
     appendU32(bytes, payloadSize);
     return bytes;
 }
@@ -210,8 +209,7 @@ bool decodeHeader(const uint8_t *data, size_t size, Header &header)
     uint16_t version, command;
     if (!decoder.getU32(header.magic) || !decoder.getU16(version) ||
         !decoder.getU16(command) || !decoder.getU32(header.sequence) ||
-        !decoder.getU64(header.token) || !decoder.getU32(header.size) ||
-        !decoder.valid())
+        !decoder.getU32(header.size) || !decoder.valid())
         return false;
     if (header.magic != Magic || version != Version)
         return false;

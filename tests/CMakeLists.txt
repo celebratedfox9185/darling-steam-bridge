@@ -18,6 +18,12 @@ target_compile_options(steam_wire_test PRIVATE -std=c++17)
 target_include_directories(steam_wire_test PRIVATE ../darling/include)
 add_test(NAME steam_wire COMMAND steam_wire_test)
 
+add_executable(steam_callback_layout_test src/steam_callback_layout.cpp
+    ../darling/src/wire.cpp)
+target_compile_options(steam_callback_layout_test PRIVATE -std=c++17)
+target_include_directories(steam_callback_layout_test PRIVATE ../darling/include)
+add_test(NAME steam_callback_layout COMMAND steam_callback_layout_test)
+
 add_library(steamclient_test SHARED src/steamclient_test.cpp)
 target_compile_options(steamclient_test PRIVATE -std=c++17 -fPIC)
 target_include_directories(steamclient_test PRIVATE ../darling/include)

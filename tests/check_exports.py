@@ -13,7 +13,7 @@ FUNCTION = re.compile(
     r"(?m)^[A-Za-z_][A-Za-z0-9_:<>,\s\*]*\b"
     r"(Steam(?:API|Internal)?_[A-Za-z0-9_]+|CreateInterface)\s*\("
 )
-ACCESSOR = re.compile(r"DEFINE_ACCESSOR\((SteamAPI_[A-Za-z0-9_]+)\s*,")
+ACCESSOR = re.compile(r"DEFINE_(?:GAMESERVER_)?ACCESSOR\((SteamAPI_[A-Za-z0-9_]+)\s*,")
 
 
 def defined_names():

@@ -26,8 +26,7 @@ int main(void)
     int failures = 0;
 
     /* Make the "no bridge" case deterministic even if the caller set it. */
-    unsetenv("DARLING_STEAM_BRIDGE");
-    unsetenv("DARLING_STEAM_BRIDGE_TOKEN");
+    unsetenv("DARLING_STEAM_BRIDGE_SOCKET");
 
     void *handle = dlopen("/usr/lib/libsteam_api.dylib", RTLD_LAZY);
     CHECK(handle != NULL);

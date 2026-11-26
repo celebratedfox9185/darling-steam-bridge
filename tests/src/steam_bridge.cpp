@@ -16,9 +16,9 @@
 
 #include "DarlingSteam/wire.h"
 
-#include <arpa/inet.h>
 #include <cerrno>
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +26,8 @@
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -88,8 +90,8 @@ struct Bridge
 {
     pid_t pid = -1;
     int output = -1;
-    uint64_t token = 0;
-    uint16_t port = 0;
+    std::string socketPath;
+    std::string guestPath;
 
     ~Bridge()
     {
@@ -101,10 +103,21 @@ struct Bridge
         }
         if (output >= 0)
             close(output);
+        if (!socketPath.empty())
+            unlink(socketPath.c_str());
+        if (!directory.empty())
+            rmdir(directory.c_str());
     }
 
     bool start(const char *bridgePath, const char *mockPath)
     {
+        char templatePath[] = "/tmp/steam-bridge-test-XXXXXX";
+        char *created = mkdtemp(templatePath);
+        if (created == nullptr)
+            return false;
+        directory = created;
+        socketPath = directory + "/bridge.sock";
+
         int fds[2];
         if (pipe(fds) < 0)
             return false;
@@ -120,7 +133,7 @@ struct Bridge
             dup2(fds[1], STDOUT_FILENO);
             close(fds[0]);
             close(fds[1]);
-            execl(bridgePath, bridgePath, "--port", "0", "--steam", mockPath,
+            execl(bridgePath, bridgePath, "--socket", socketPath.c_str(), "--steam", mockPath,
                   static_cast<char *>(nullptr));
             _exit(127);
         }
@@ -128,7 +141,8 @@ struct Bridge
         output = fds[0];
 
         std::string buffer;
-        for (int attempts = 0; attempts < 50 && (token == 0 || port == 0); ++attempts)
+        const char *socketPrefix = "STEAM_BRIDGE_SOCKET=";
+        for (int attempts = 0; attempts < 50 && guestPath.empty(); ++attempts)
         {
             pollfd pollFd{output, POLLIN | POLLHUP, 0};
             int ready = poll(&pollFd, 1, 100);
@@ -152,51 +166,53 @@ struct Bridge
             {
                 std::string line = buffer.substr(0, newline);
                 buffer.erase(0, newline + 1);
-                const char *tokenPrefix = "STEAM_BRIDGE_TOKEN=";
-                const char *portPrefix = "STEAM_BRIDGE_PORT=";
-                if (line.rfind(tokenPrefix, 0) == 0)
-                    token = strtoull(line.c_str() + strlen(tokenPrefix), nullptr, 0);
-                else if (line.rfind(portPrefix, 0) == 0)
-                    port = static_cast<uint16_t>(strtoul(line.c_str() + strlen(portPrefix), nullptr, 10));
+                if (line.rfind(socketPrefix, 0) == 0)
+                    guestPath = line.substr(strlen(socketPrefix));
             }
         }
-        return token != 0 && port != 0;
+        return !guestPath.empty();
     }
 
     int connect() const
     {
-        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
         if (fd < 0)
             return -1;
-        sockaddr_in address{};
-        address.sin_family = AF_INET;
-        address.sin_port = htons(port);
-        if (inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) != 1 ||
-            ::connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) < 0)
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        if (socketPath.size() >= sizeof(address.sun_path))
+        {
+            close(fd);
+            return -1;
+        }
+        memcpy(address.sun_path, socketPath.c_str(), socketPath.size() + 1);
+        socklen_t length = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) +
+                                                  socketPath.size() + 1);
+        if (::connect(fd, reinterpret_cast<sockaddr *>(&address), length) < 0)
         {
             close(fd);
             return -1;
         }
         return fd;
     }
+
+private:
+    std::string directory;
 };
 
 struct Client
 {
     int fd;
-    uint64_t token;
     uint32_t sequence = 1;
 
-    bool exchange(Command command, const Bytes &payload, Bytes &response,
-                  uint64_t overrideToken = 0)
+    bool exchange(Command command, const Bytes &payload, Bytes &response)
     {
-        auto header = encodeHeader(command, sequence, overrideToken != 0 ? overrideToken : token,
-                                   static_cast<uint32_t>(payload.size()));
+        auto header = encodeHeader(command, sequence, static_cast<uint32_t>(payload.size()));
         if (!writeExact(fd, header.data(), header.size()) ||
             (payload.size() != 0 && !writeExact(fd, payload.data(), payload.size())))
             return false;
 
-        uint8_t headerBytes[24];
+        uint8_t headerBytes[16];
         Header reply{};
         if (!readExact(fd, headerBytes, sizeof(headerBytes)) ||
             !decodeHeader(headerBytes, sizeof(headerBytes), reply) ||
@@ -241,7 +257,7 @@ void testRpc(const char *bridgePath, const char *mockPath)
     CHECK(fd >= 0);
     if (fd < 0)
         return;
-    Client client{fd, bridge.token};
+    Client client{fd};
 
     Bytes response;
     CHECK(client.exchange(Command::Ping, Bytes(), response));
@@ -376,28 +392,103 @@ void testRpc(const char *bridgePath, const char *mockPath)
     CHECK(result.getU32(success) && success == 1);
     CHECK(result.getU32(failed) && failed == 0);
     CHECK(result.getBlob(data) && data.size() == 64 && data[0] == 0x10 && data[7] == 0x17);
+
+    // Game server initialization uses a separate pipe and user, and its
+    // callbacks are read from that pipe rather than the client's.
+    Encoder failedInit;
+    failedInit.putU32(0);
+    failedInit.putU16(27015);
+    failedInit.putU16(27016);
+    failedInit.putU32(3);
+    failedInit.putString("bad");
+    failedInit.putString("SteamGameServer015");
+    CHECK(client.exchange(Command::InitGameServer, failedInit.bytes(), response));
+    Decoder failedDecoder(response.data(), response.size());
+    uint32_t failedResult = 0;
+    uint64_t ignoredPipe = 1;
+    uint64_t ignoredUser = 1;
+    std::string failedError;
+    CHECK(failedDecoder.getU32(failedResult) && failedResult == 3);
+    CHECK(failedDecoder.getU64(ignoredPipe) && ignoredPipe == 0);
+    CHECK(failedDecoder.getU64(ignoredUser) && ignoredUser == 0);
+    CHECK(failedDecoder.getString(failedError) && failedError == "mock init failure");
+
+    Encoder gameServerInit;
+    gameServerInit.putU32(0);
+    gameServerInit.putU16(27015);
+    gameServerInit.putU16(27016);
+    gameServerInit.putU32(3); // eServerModeAuthenticationAndSecure
+    gameServerInit.putString("1.0.0.0");
+    gameServerInit.putString("SteamGameServer015");
+    CHECK(client.exchange(Command::InitGameServer, gameServerInit.bytes(), response));
+    Decoder gameServer(response.data(), response.size());
+    uint32_t initResult = 99;
+    uint64_t gamePipe = 0;
+    uint64_t gameUser = 0;
+    std::string initError;
+    CHECK(gameServer.getU32(initResult) && initResult == 0);
+    CHECK(gameServer.getU64(gamePipe) && gamePipe == 99);
+    CHECK(gameServer.getU64(gameUser) && gameUser == 98);
+    CHECK(gameServer.getString(initError) && initError.empty());
+    CHECK(gameServer.valid());
+
+    CHECK(client.exchange(Command::GameServerStatus, Bytes(), response));
+    Decoder statusDecoder(response.data(), response.size());
+    uint8_t secure = 0;
+    uint64_t gameId = 0;
+    CHECK(statusDecoder.getU8(secure) && secure == 1);
+    CHECK(statusDecoder.getU64(gameId) && gameId == 0x1234567890abcdefULL);
+
+    Encoder gameServerCreate;
+    gameServerCreate.putString("SteamGameServer015");
+    CHECK(client.exchange(Command::CreateInterface, gameServerCreate.bytes(), response));
+    Decoder gameCreated(response.data(), response.size());
+    uint64_t gameHandle = 0;
+    CHECK(gameCreated.getU64(gameHandle) && gameHandle == handle);
+    IntegerArguments gameIntegers{};
+    FloatArguments gameFloats{};
+    gameIntegers[0] = 5;
+    Encoder gameCall;
+    encodeCall(gameCall, gameHandle, 6, gameIntegers, gameFloats);
+    CHECK(client.exchange(Command::Call, gameCall.bytes(), response));
+    Decoder gameResult(response.data(), response.size());
+    uint64_t gameInteger = 0;
+    uint64_t gameFloatBits = 0;
+    CHECK(decodeResult(gameResult, gameInteger, gameFloatBits) && gameInteger == 6);
+
+    Encoder gameCallback;
+    gameCallback.putU64(gamePipe);
+    gameCallback.putU32(64);
+    CHECK(client.exchange(Command::NextCallback, gameCallback.bytes(), response));
+    Decoder gameCallbackResult(response.data(), response.size());
+    CHECK(gameCallbackResult.getU32(present) && present == 1);
+    CHECK(gameCallbackResult.getU32(user) && user == 98);
+    CHECK(gameCallbackResult.getU32(id) && id == 200);
+    CHECK(gameCallbackResult.getBlob(data) &&
+          data == Bytes({0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44}));
+
+    CHECK(client.exchange(Command::ShutdownGameServer, Bytes(), response));
+    CHECK(response.empty());
+    CHECK(client.exchange(Command::GameServerStatus, Bytes(), response));
+    Decoder afterShutdown(response.data(), response.size());
+    CHECK(afterShutdown.getU8(secure) && secure == 0);
     close(fd);
 
-    // A wrong authentication token must be rejected without a reply.
-    int bad = bridge.connect();
-    CHECK(bad >= 0);
-    if (bad >= 0)
-    {
-        Client badClient{bad, bridge.token};
-        auto header = encodeHeader(Command::Ping, badClient.sequence, bridge.token + 1, 0);
-        CHECK(writeExact(bad, header.data(), header.size()));
-        CHECK(serverClosed(bad));
-        close(bad);
-    }
+    // Access control is the socket's file mode; the guest spelling must use
+    // /Volumes/SystemRoot so Darling resolves it to the same host path.
+    struct stat socketInfo{};
+    CHECK(stat(bridge.socketPath.c_str(), &socketInfo) == 0);
+    CHECK(S_ISSOCK(socketInfo.st_mode));
+    CHECK((socketInfo.st_mode & 0777) == 0600);
+    CHECK(bridge.guestPath.rfind("/Volumes/SystemRoot", 0) == 0);
 
-    // A malformed request must not be answered either.
+    // A malformed request must not be answered.
     int malformed = bridge.connect();
     CHECK(malformed >= 0);
     if (malformed >= 0)
     {
-        Client badClient{malformed, bridge.token};
         Bytes payload(1, 0);
-        auto header = encodeHeader(Command::Call, badClient.sequence, bridge.token, 1);
+        auto header = encodeHeader(Command::Call, 1, 1);
         CHECK(writeExact(malformed, header.data(), header.size()));
         CHECK(writeExact(malformed, payload.data(), payload.size()));
         CHECK(serverClosed(malformed));
@@ -418,7 +509,7 @@ void testMissingVersionCheck(const char *bridgePath, const char *mockPath)
     CHECK(fd >= 0);
     if (fd < 0)
         return;
-    Client client{fd, bridge.token};
+    Client client{fd};
 
     Encoder names;
     names.putU32(1);

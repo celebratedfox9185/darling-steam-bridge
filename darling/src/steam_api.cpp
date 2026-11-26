@@ -20,16 +20,16 @@
 
 #include "steam_api_internal.h"
 
-#include <arpa/inet.h>
 #include <algorithm>
 #include <cerrno>
+#include <cstddef>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
-#include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -54,6 +54,13 @@ constexpr uint32_t ApiCallCompletedCallback = 703;
 constexpr uint32_t CallbackBufferSize = 16 * 1024;
 constexpr uint32_t MaxCallbacksPerFrame = 64;
 constexpr const char *ClientInterfaceVersion = "SteamClient017";
+// Interface versions SteamGameServer_InitEx asks the host to validate, from
+// the public gameserver header.  Embedded NULs separate the names and the
+// final two NULs terminate the list.
+constexpr char GameServerInterfaceVersions[] =
+    "SteamUtils011\0SteamNetworkingUtils003\0SteamGameServer015\0"
+    "SteamGameServerStats001\0SteamHTTP003\0SteamInventory003\0SteamNetworking006\0"
+    "SteamNetworkingMessages002\0SteamNetworkingSockets013\0SteamUGC021\0";
 
 struct Proxy
 {
@@ -62,7 +69,11 @@ struct Proxy
     std::string name;
 };
 
-// CallbackMsg_t layout on non-Windows targets (VALVE_CALLBACK_PACK_LARGE).
+// CallbackMsg_t uses VALVE_CALLBACK_PACK_SMALL on Linux, macOS and FreeBSD,
+// including in 64-bit builds.  Its fields sit at offsets 0, 4, 8 and
+// 8 + sizeof(void *); total size is 12 + sizeof(void *).  Natural alignment
+// would add four bytes of padding before `size`.
+#pragma pack(push, 4)
 struct CallbackMessage
 {
     int user;
@@ -70,31 +81,17 @@ struct CallbackMessage
     uint8_t *param;
     int size;
 };
+#pragma pack(pop)
+static_assert(offsetof(CallbackMessage, size) == 8 + sizeof(void *),
+              "unexpected CallbackMsg_t layout");
 
 struct Connection
 {
     std::mutex mutex;
     int fd = -1;
-    uint64_t token = 0;
     uint32_t sequence = 1;
     bool tried = false;
     bool initialized = false;
-
-    static bool parseAddress(const char *spec, std::string &host, uint16_t &port)
-    {
-        if (spec == nullptr || *spec == '\0')
-            return false;
-        std::string value(spec);
-        auto colon = value.rfind(':');
-        if (colon == std::string::npos || colon == 0 || colon + 1 == value.size())
-            return false;
-        host = value.substr(0, colon);
-        unsigned long parsed = strtoul(value.c_str() + colon + 1, nullptr, 10);
-        if (parsed == 0 || parsed > 65535)
-            return false;
-        port = static_cast<uint16_t>(parsed);
-        return true;
-    }
 
     bool connect()
     {
@@ -104,38 +101,27 @@ struct Connection
             return false;
         tried = true;
 
-        const char *tokenValue = getenv("DARLING_STEAM_BRIDGE_TOKEN");
-        if (tokenValue == nullptr || *tokenValue == '\0')
+        // The helper prints the guest spelling of this path, which normally
+        // starts with /Volumes/SystemRoot so Darling resolves it to the real
+        // host filesystem socket.  No token is needed: the socket is mode 0600
+        // and owned by the user running both the helper and Darling.
+        const char *path = getenv("DARLING_STEAM_BRIDGE_SOCKET");
+        if (path == nullptr || *path == '\0')
             return false;
-        token = strtoull(tokenValue, nullptr, 0);
-        if (token == 0)
+        size_t length = strlen(path);
+        if (length >= sizeof(sockaddr_un::sun_path))
             return false;
-
-        std::string host;
-        uint16_t port;
-        const char *address = getenv("DARLING_STEAM_BRIDGE");
-        if (!parseAddress(address, host, port))
-        {
-            host = "127.0.0.1";
-            port = Wire::DefaultPort;
-        }
 
         signal(SIGPIPE, SIG_IGN);
-        fd = socket(AF_INET, SOCK_STREAM, 0);
+        fd = socket(AF_UNIX, SOCK_STREAM, 0);
         if (fd < 0)
             return false;
 
-        sockaddr_in addressIn{};
-        addressIn.sin_family = AF_INET;
-        addressIn.sin_port = htons(port);
-        if (inet_pton(AF_INET, host.c_str(), &addressIn.sin_addr) != 1)
-        {
-            close(fd);
-            fd = -1;
-            return false;
-        }
-
-        if (::connect(fd, reinterpret_cast<sockaddr *>(&addressIn), sizeof(addressIn)) < 0)
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        memcpy(address.sun_path, path, length + 1);
+        socklen_t addressLength = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + length + 1);
+        if (::connect(fd, reinterpret_cast<sockaddr *>(&address), addressLength) < 0)
         {
             close(fd);
             fd = -1;
@@ -191,7 +177,7 @@ struct Connection
             return false;
 
         uint32_t seq = sequence++;
-        auto header = Wire::encodeHeader(command, seq, token, static_cast<uint32_t>(payload.size()));
+        auto header = Wire::encodeHeader(command, seq, static_cast<uint32_t>(payload.size()));
         if (!writeExact(header.data(), header.size()) ||
             (payload.size() != 0 && !writeExact(payload.data(), payload.size())))
         {
@@ -200,12 +186,12 @@ struct Connection
             return false;
         }
 
-        uint8_t headerBytes[24];
+        uint8_t headerBytes[16];
         Wire::Header reply;
         if (!readExact(headerBytes, sizeof(headerBytes)) ||
             !Wire::decodeHeader(headerBytes, sizeof(headerBytes), reply) ||
             reply.command != static_cast<uint16_t>(command) || reply.sequence != seq ||
-            reply.token != token || reply.size > Wire::MaxPayload)
+            reply.size > Wire::MaxPayload)
         {
             close(fd);
             fd = -1;
@@ -238,16 +224,32 @@ Connection &connection()
     return instance;
 }
 
+struct CallbackRegistration
+{
+    void *object;
+    int id;
+    bool gameServer;
+};
+
+struct CallResultRegistration
+{
+    void *object;
+    uint64_t call;
+    bool gameServer;
+};
+
 struct State
 {
     std::mutex mutex;
     std::unordered_map<std::string, Proxy *> byName;
     std::unordered_map<void *, Proxy *> byPointer;
-    std::vector<std::pair<void *, int>> callbacks;
-    std::vector<std::pair<void *, uint64_t>> callResults;
+    std::vector<CallbackRegistration> callbacks;
+    std::vector<CallResultRegistration> callResults;
     void *lastCallbackData = nullptr;
     uint64_t pipe = 0;
     uint64_t user = 0;
+    uint64_t gameServerPipe = 0;
+    uint64_t gameServerUser = 0;
     bool interfacesCreated = false;
 };
 
@@ -271,6 +273,19 @@ double bitsDouble(uint64_t bits)
     static_assert(sizeof(bits) == sizeof(value), "unexpected double size");
     memcpy(&value, &bits, sizeof(value));
     return value;
+}
+
+// CCallbackBase from the public SDK starts with a vtable pointer followed by
+// a uint8 flags byte.  STEAM_GAMESERVER_CALLBACK calls SetGameserverFlag(),
+// which sets bit 0x02; those callbacks must be dispatched from the game
+// server pipe instead of the client pipe.
+bool gameServerFlag(void *object)
+{
+    if (object == nullptr)
+        return false;
+    uint8_t flags = 0;
+    memcpy(&flags, static_cast<uint8_t *>(object) + sizeof(void *), sizeof(flags));
+    return (flags & 0x02) != 0;
 }
 
 Proxy *findProxy(void *pointer)
@@ -413,10 +428,10 @@ void dispatchCallResult(void *object, void *data, bool failed, uint64_t call)
     run(object, data, failed, call);
 }
 
-bool fetchCallback(uint32_t capacity, int &id, int &user, Wire::Bytes &data)
+bool fetchCallback(uint64_t pipe, uint32_t capacity, int &id, int &user, Wire::Bytes &data)
 {
     Wire::Encoder encoder;
-    encoder.putU64(state().pipe);
+    encoder.putU64(pipe);
     encoder.putU32(capacity);
     Wire::Bytes response;
     if (!connection().call(Wire::Command::NextCallback, encoder.bytes(), response))
@@ -432,10 +447,10 @@ bool fetchCallback(uint32_t capacity, int &id, int &user, Wire::Bytes &data)
     return present != 0;
 }
 
-bool fetchCallResult(uint64_t call, int expected, Wire::Bytes &data, bool &failed)
+bool fetchCallResult(uint64_t pipe, uint64_t call, int expected, Wire::Bytes &data, bool &failed)
 {
     Wire::Encoder encoder;
-    encoder.putU64(state().pipe);
+    encoder.putU64(pipe);
     encoder.putU64(call);
     encoder.putU32(static_cast<uint32_t>(expected));
     encoder.putU32(CallbackBufferSize);
@@ -452,13 +467,13 @@ bool fetchCallResult(uint64_t call, int expected, Wire::Bytes &data, bool &faile
     return success != 0;
 }
 
-void dispatchCallbacks()
+void dispatchCallbacks(uint64_t pipe, bool gameServer)
 {
     for (uint32_t i = 0; i < MaxCallbacksPerFrame; ++i)
     {
         int id = 0, ignoredUser = 0;
         Wire::Bytes data;
-        if (!fetchCallback(CallbackBufferSize, id, ignoredUser, data))
+        if (!fetchCallback(pipe, CallbackBufferSize, id, ignoredUser, data))
             return;
 
         auto &s = state();
@@ -471,17 +486,17 @@ void dispatchCallbacks()
 
             Wire::Bytes result;
             bool failed = false;
-            if (!fetchCallResult(call, expected, result, failed))
+            if (!fetchCallResult(pipe, call, expected, result, failed))
                 continue;
-            std::vector<std::pair<void *, uint64_t>> matches;
+            std::vector<CallResultRegistration> matches;
             {
                 std::lock_guard<std::mutex> lock(s.mutex);
                 for (const auto &entry : s.callResults)
-                    if (entry.second == call)
+                    if (entry.call == call && entry.gameServer == gameServer)
                         matches.push_back(entry);
             }
             for (const auto &entry : matches)
-                dispatchCallResult(entry.first, result.data(), failed, call);
+                dispatchCallResult(entry.object, result.data(), failed, call);
         }
         else
         {
@@ -489,13 +504,59 @@ void dispatchCallbacks()
             {
                 std::lock_guard<std::mutex> lock(s.mutex);
                 for (const auto &entry : s.callbacks)
-                    if (entry.second == id)
-                        matches.push_back(entry.first);
+                    if (entry.id == id && entry.gameServer == gameServer)
+                        matches.push_back(entry.object);
             }
             for (void *object : matches)
                 dispatchCallback(object, data.data());
         }
     }
+}
+
+size_t interfaceVersionListLength(const char *list)
+{
+    if (list == nullptr)
+        return 0;
+    size_t length = 0;
+    // SteamInternal_GameServer_Init_V2 receives a double-NUL-terminated list.
+    while (list[length] != '\0' || list[length + 1] != '\0')
+        ++length;
+    return length + 2;
+}
+
+bool initGameServer(uint32_t ip, uint16_t gamePort, uint16_t queryPort, uint32_t mode,
+                    const char *version, const char *interfaceVersions, uint32_t &result,
+                    std::string &error)
+{
+    if (version == nullptr)
+        version = "";
+    if (interfaceVersions == nullptr)
+        interfaceVersions = GameServerInterfaceVersions;
+
+    Wire::Encoder encoder;
+    encoder.putU32(ip);
+    encoder.putU16(gamePort);
+    encoder.putU16(queryPort);
+    encoder.putU32(mode);
+    encoder.putString(version);
+    encoder.putString(std::string(interfaceVersions,
+                                  interfaceVersionListLength(interfaceVersions)));
+
+    Wire::Bytes response;
+    if (!connection().call(Wire::Command::InitGameServer, encoder.bytes(), response))
+        return false;
+
+    Wire::Decoder decoder(response.data(), response.size());
+    uint64_t pipe = 0;
+    uint64_t user = 0;
+    if (!decoder.getU32(result) || !decoder.getU64(pipe) || !decoder.getU64(user) ||
+        !decoder.getString(error) || !decoder.valid())
+        return false;
+
+    std::lock_guard<std::mutex> lock(state().mutex);
+    state().gameServerPipe = result == 0 ? pipe : 0;
+    state().gameServerUser = result == 0 ? user : 0;
+    return result == 0;
 }
 } // namespace
 
@@ -650,12 +711,22 @@ int SteamAPI_IsSteamRunning()
 
 void SteamAPI_RunCallbacks()
 {
-    dispatchCallbacks();
+    uint64_t pipe;
+    {
+        std::lock_guard<std::mutex> lock(state().mutex);
+        pipe = state().pipe;
+    }
+    dispatchCallbacks(pipe, false);
 }
 
 void SteamGameServer_RunCallbacks()
 {
-    dispatchCallbacks();
+    uint64_t pipe;
+    {
+        std::lock_guard<std::mutex> lock(state().mutex);
+        pipe = state().gameServerPipe;
+    }
+    dispatchCallbacks(pipe, true);
 }
 
 void SteamAPI_RegisterCallback(void *object, int id)
@@ -663,7 +734,7 @@ void SteamAPI_RegisterCallback(void *object, int id)
     if (object == nullptr || id == 0)
         return;
     std::lock_guard<std::mutex> lock(state().mutex);
-    state().callbacks.emplace_back(object, id);
+    state().callbacks.emplace_back(CallbackRegistration{object, id, gameServerFlag(object)});
 }
 
 void SteamAPI_UnregisterCallback(void *object)
@@ -671,7 +742,7 @@ void SteamAPI_UnregisterCallback(void *object)
     std::lock_guard<std::mutex> lock(state().mutex);
     auto &entries = state().callbacks;
     entries.erase(std::remove_if(entries.begin(), entries.end(),
-                                 [object](const auto &entry) { return entry.first == object; }),
+                                 [object](const auto &entry) { return entry.object == object; }),
                   entries.end());
 }
 
@@ -680,7 +751,7 @@ void SteamAPI_RegisterCallResult(void *object, uint64_t call)
     if (object == nullptr || call == 0)
         return;
     std::lock_guard<std::mutex> lock(state().mutex);
-    state().callResults.emplace_back(object, call);
+    state().callResults.emplace_back(CallResultRegistration{object, call, gameServerFlag(object)});
 }
 
 void SteamAPI_UnregisterCallResult(void *object, uint64_t call)
@@ -688,7 +759,7 @@ void SteamAPI_UnregisterCallResult(void *object, uint64_t call)
     std::lock_guard<std::mutex> lock(state().mutex);
     auto &entries = state().callResults;
     entries.erase(std::remove_if(entries.begin(), entries.end(), [object, call](const auto &entry) {
-                      return entry.first == object && entry.second == call;
+                      return entry.object == object && entry.call == call;
                   }),
                   entries.end());
 }
@@ -721,19 +792,17 @@ void SteamAPI_ManualDispatch_Init()
 
 void SteamAPI_ManualDispatch_RunFrame(uint64_t pipe)
 {
-    (void)pipe;
-    dispatchCallbacks();
+    dispatchCallbacks(pipe, false);
 }
 
 int SteamAPI_ManualDispatch_GetNextCallback(uint64_t pipe, void *message)
 {
-    (void)pipe;
     if (message == nullptr)
         return 0;
 
     int id = 0, user = 0;
     Wire::Bytes data;
-    if (!fetchCallback(CallbackBufferSize, id, user, data))
+    if (!fetchCallback(pipe, CallbackBufferSize, id, user, data))
         return 0;
 
     auto &s = state();
@@ -763,11 +832,10 @@ void SteamAPI_ManualDispatch_FreeLastCallback(uint64_t pipe)
 int SteamAPI_ManualDispatch_GetAPICallResult(uint64_t pipe, uint64_t call, void *callback,
                                              int size, int expected, void *failed)
 {
-    (void)pipe;
     Wire::Bytes data;
     bool callFailed = false;
     if (callback == nullptr || size < 0 ||
-        !fetchCallResult(call, expected, data, callFailed))
+        !fetchCallResult(pipe, call, expected, data, callFailed))
         return 0;
     size_t copied = data.size() < static_cast<size_t>(size) ? data.size() : static_cast<size_t>(size);
     memcpy(callback, data.data(), copied);
@@ -788,14 +856,94 @@ uint64_t SteamAPI_GetHSteamUser()
     return state().user;
 }
 
+int SteamGameServer_InitEx(uint32_t ip, uint16_t gamePort, uint16_t queryPort, uint32_t mode,
+                           const char *version, char *errorMessage)
+{
+    uint32_t result = InitNoSteamClient;
+    std::string error;
+    initGameServer(ip, gamePort, queryPort, mode, version, nullptr, result, error);
+    if (errorMessage != nullptr)
+    {
+        size_t length = error.size() < 1023 ? error.size() : 1023;
+        memcpy(errorMessage, error.data(), length);
+        errorMessage[length] = '\0';
+    }
+    return static_cast<int>(result);
+}
+
+bool SteamGameServer_Init(uint32_t ip, uint16_t gamePort, uint16_t queryPort, uint32_t mode,
+                          const char *version)
+{
+    return SteamGameServer_InitEx(ip, gamePort, queryPort, mode, version, nullptr) == InitOK;
+}
+
+int SteamInternal_GameServer_Init_V2(uint32_t ip, uint16_t gamePort, uint16_t queryPort,
+                                     uint32_t mode, const char *version,
+                                     const char *interfaceVersions, char *errorMessage)
+{
+    uint32_t result = InitNoSteamClient;
+    std::string error;
+    initGameServer(ip, gamePort, queryPort, mode, version, interfaceVersions, result, error);
+    if (errorMessage != nullptr)
+    {
+        size_t length = error.size() < 1023 ? error.size() : 1023;
+        memcpy(errorMessage, error.data(), length);
+        errorMessage[length] = '\0';
+    }
+    return static_cast<int>(result);
+}
+
+void SteamGameServer_Shutdown()
+{
+    Wire::Bytes response;
+    connection().call(Wire::Command::ShutdownGameServer, Wire::Bytes(), response);
+    std::lock_guard<std::mutex> lock(state().mutex);
+    state().gameServerPipe = 0;
+    state().gameServerUser = 0;
+}
+
+static bool gameServerStatus(bool &secure, uint64_t &steamId)
+{
+    Wire::Bytes response;
+    if (!connection().call(Wire::Command::GameServerStatus, Wire::Bytes(), response))
+        return false;
+    Wire::Decoder decoder(response.data(), response.size());
+    uint8_t secureFlag = 0;
+    if (!decoder.getU8(secureFlag) || !decoder.getU64(steamId) || !decoder.valid())
+        return false;
+    secure = secureFlag != 0;
+    return true;
+}
+
+bool SteamGameServer_BSecure()
+{
+    bool secure = false;
+    uint64_t ignored = 0;
+    return gameServerStatus(secure, ignored) && secure;
+}
+
+uint64_t SteamGameServer_GetSteamID()
+{
+    bool ignoredSecure = false;
+    uint64_t steamId = 0;
+    gameServerStatus(ignoredSecure, steamId);
+    return steamId;
+}
+
+void SteamGameServer_ReleaseCurrentThreadMemory()
+{
+}
+
 uint64_t SteamGameServer_GetHSteamPipe()
 {
-    return 0;
+    std::lock_guard<std::mutex> lock(state().mutex);
+    return state().gameServerPipe;
 }
 
 uint64_t SteamGameServer_GetHSteamUser()
 {
-    return 0;
+    std::lock_guard<std::mutex> lock(state().mutex);
+    return state().gameServerUser;
 }
 
 void *SteamInternal_FindOrCreateUserInterface(uint64_t user, const char *version)
@@ -807,10 +955,10 @@ void *SteamInternal_FindOrCreateUserInterface(uint64_t user, const char *version
 void *SteamInternal_FindOrCreateGameServerInterface(uint64_t user, const char *version)
 {
     (void)user;
-    (void)version;
-    // Game server interfaces need a separate pipe and user; do not silently
-    // return a client interface under a game server name.
-    return nullptr;
+    // The host owns the game server pipe established by SteamGameServer_Init.
+    // Interface names are still resolved by CreateInterface; the returned
+    // pointer is wrapped as a guest proxy just like a client interface.
+    return SteamInternal_CreateInterface(version);
 }
 
 void *SteamInternal_ContextInit(void *context)

@@ -10,11 +10,11 @@ is an independent implementation and does not contain Proton or Valve code.
 ```
 guest Mach-O process
     libsteam_api.dylib  (Darling shim, exports the Steamworks C ABI)
-             |  loopback TCP + 64-bit token
-             v
+              |  Unix-domain socket
+              v
     darling-steam-bridge (native Linux helper)
-             |  dlopen()
-             v
+              |  dlopen()
+              v
     host steamclient.so  (owned by the running Linux Steam client)
 ```
 
@@ -63,28 +63,32 @@ python3 darling/tools/gen_trampolines.py --check   # CI/idempotence check
 
 ## Using it
 
-Start the helper on the host. It prints the values the guest needs:
+Start the helper on the host. It prints the guest-visible socket path:
 
 ```
-$ darling-steam-bridge --port 27105 > /tmp/steam-bridge.env 2>&1 &
+$ darling-steam-bridge > /tmp/steam-bridge.env 2>&1 &
 $ cat /tmp/steam-bridge.env
-STEAM_BRIDGE_TOKEN=0x0123456789abcdef
-STEAM_BRIDGE_PORT=27105
+STEAM_BRIDGE_SOCKET=/Volumes/SystemRoot/tmp/darling-steam-bridge-1000.sock
 ```
 
-Then pass them into the guest through the launcher (Darling forwards host
+Then pass that path into the guest through the launcher (Darling forwards host
 environment variables into the container):
 
 ```
-$ eval "$(grep '^STEAM_BRIDGE_' /tmp/steam-bridge.env)"
-$ DARLING_STEAM_BRIDGE=127.0.0.1:$STEAM_BRIDGE_PORT \
-  DARLING_STEAM_BRIDGE_TOKEN=$STEAM_BRIDGE_TOKEN \
+$ eval "$(grep '^STEAM_BRIDGE_SOCKET=' /tmp/steam-bridge.env)"
+$ DARLING_STEAM_BRIDGE_SOCKET=$STEAM_BRIDGE_SOCKET \
   SteamAppId=480 \
   darling shell /Volumes/SystemRoot/path/to/game
 ```
 
-`--port 0` asks the host for an ephemeral port; read the actual value from
-`STEAM_BRIDGE_PORT`. The helper finds the host library through
+By default the helper creates `$XDG_RUNTIME_DIR/darling-steam-bridge.sock` when
+that variable is set, otherwise `/tmp/darling-steam-bridge-<uid>.sock`. The
+printed path uses Darling's `/Volumes/SystemRoot` prefix so the guest resolves
+it to the same real host file. Use `--socket /path/to/socket` to choose a
+different location; keep the path short enough for `sockaddr_un` (104 bytes in
+the guest).
+
+The helper finds the host library through
 `STEAM_COMPAT_CLIENT_INSTALL_PATH/steamclient.so`, then
 `~/.steam/sdk64/steamclient.so`, then the dynamic loader search path. Use
 `--steam /path/to/steamclient.so` to override this.
@@ -108,13 +112,17 @@ one; that is outside the scope of this component.
 - Versioned accessor exports such as `SteamAPI_SteamUser_v023` and
   `SteamAPI_SteamApps_v009`
 - A bounded but useful set of `SteamAPI_ISteamXxx_*` flat exports for
-  `ISteamClient`, `ISteamUser`, `ISteamFriends`, `ISteamUtils`, `ISteamApps` and
-  `ISteamUserStats`
+  `ISteamClient`, `ISteamUser`, `ISteamFriends`, `ISteamUtils`, `ISteamApps`,
+  `ISteamUserStats`, `ISteamGameServer` and `ISteamGameServerStats`
 - Typed marshalling for flat methods taking strings, byte buffers or pointer
   outputs: guest addresses are replaced with host allocations, and returned
   strings/interfaces are copied back into guest-owned proxies
 - Callback and API-call-result delivery via the host's `Steam_BGetCallback`,
   `Steam_GetAPICallResult` and `Steam_FreeLastCallback`
+- Game server initialization/shutdown through
+  `SteamInternal_GameServer_Init_V2`, with separate game server pipe/user
+  handles and callback routing for callbacks registered with
+  `STEAM_GAMESERVER_CALLBACK`
 
 `SteamInternal_SteamAPI_Init` checks the interface version list supplied by the
 game's headers against the host's `Steam_IsKnownInterface` and reports the
@@ -142,15 +150,15 @@ These are known gaps. The one compatibility fallback (a host library without
   methods that take or return memory.
 - **Flat C exports are a bounded subset.** Versioned accessors and the most
   common `ISteamClient`, `ISteamUser`, `ISteamFriends`, `ISteamUtils`,
-  `ISteamApps` and `ISteamUserStats` methods are provided. Games importing
-  other flat entry points will still fail to load. Extending them should be
-  mechanical and derived from public SDK declarations, not application-specific.
-- **Game server interfaces** are not implemented. The handle accessors and
-  `SteamInternal_FindOrCreateGameServerInterface` return zero/null rather than
-  aliasing a client interface.
-- **Callback payloads** are copied byte-for-byte. This assumes the macOS and
-  Linux layouts agree (both LP64, eight-byte callback packing). Callbacks
-  whose layout differs need an explicit converter.
+  `ISteamApps`, `ISteamUserStats`, `ISteamGameServer` and
+  `ISteamGameServerStats` methods are provided. Games importing other flat
+  entry points will still fail to load. Extending them should be mechanical
+  and derived from public SDK declarations, not application-specific.
+- **Callback payload compatibility is version-dependent.** Payloads are copied
+  byte-for-byte. The envelope uses the SDK's 4-byte `VALVE_CALLBACK_PACK_SMALL`
+  layout on Linux/macOS/FreeBSD; `steam_callback_layout` pins its offsets. The
+  guest and host must still use SDK versions with matching callback struct
+  layouts. Callbacks whose layouts differ need an explicit converter.
 - **Overlay integration** is limited to delivering `GameOverlayActivated_t`
   like any other callback. No window-system or input-event integration is done.
 - **RestartAppIfNecessary** always returns false ("continue running"), which is
@@ -164,11 +172,14 @@ x86_64 and i386 slices.
 
 ## Security
 
-The helper listens only on `127.0.0.1` and requires the 64-bit token on every
-request. The token is generated from `/dev/urandom` and printed once at start.
-Any local process that learns the token can drive the host Steam client through
-the helper, so do not hand it to untrusted guests. There is no encryption: the
-threat model is other *local* processes, not network observers.
+The helper binds a filesystem Unix socket owned by the invoking user with mode
+0600; there is no TCP listener and no shared secret in the protocol. A stale
+socket path is replaced only if it is already a socket owned by that user.
+
+Any process that can open the socket can drive the host Steam client through
+the helper, so use a private directory if other users on the machine are not
+trusted. There is no encryption: the threat model is other local processes,
+not network observers.
 
 ## Tests
 
@@ -187,37 +198,26 @@ ctest --test-dir build -R steam_ --output-on-failure
   including the slots occupied by `STEAM_PRIVATE_API` members.
 - `steam_wire` covers the codec, malformed headers, truncated payloads and the
   buffer/string marshalling format.
+- `steam_callback_layout` pins `VALVE_CALLBACK_PACK_SMALL`, representative
+  callback struct layouts and byte-for-byte payload delivery.
 - `steam_bridge` covers interface creation, vtable replay (including a
   floating-point return), buffer/string/interface marshalling, callbacks and
   their user handles, call results, version checks (including a mock without
-  `Steam_IsKnownInterface`), bad tokens and malformed requests.
+  `Steam_IsKnownInterface`), game server init/status/callbacks and malformed
+  requests.
 
 To check that the guest sources still compile as 32-bit code, from a Darling
 checkout:
 
 ```
 clang++ -m32 -std=c++17 -D_LIBCPP_DISABLE_AVAILABILITY -fsyntax-only \
-  -Idarling/include \
-  -I../src/external/libcxx/include \
-  -I../src/external/libcxxabi/include \
-  darling/src/*.cpp
+  -Isrc/external/darling-steam-bridge/darling/include \
+  -Isrc/external/libcxx/include \
+  -Isrc/external/libcxxabi/include \
+  src/external/darling-steam-bridge/darling/src/*.cpp
 ```
 
 A guest-side failure-path test is in `tests/src/steam_api_guest.c`. Build it
 with `guest-cc.sh` from the Darling skills repository and run it with `darling
-shell`; it unsets the bridge variables and verifies that init fails cleanly
+shell`; it unsets the bridge variable and verifies that init fails cleanly
 without a helper.
-
-## Provenance
-
-- Public Steamworks SDK headers (mirror: `rlabrecque/SteamworksSDK`) were used
-  only to confirm exported names, callback identifiers, interface versions and
-  public structure layouts. No SDK header, implementation or binary is shipped
-  here.
-- Proton's `lsteamclient` was reviewed at an architectural level to understand
-  the guest/host split. No Proton or Wine code, generated files, comments or
-  test fixtures were copied.
-- Darling issue #2195 supplied the motivating failure report; no third-party
-  application was disassembled or inspected for this change.
-- No Apple binary, restricted source, disassembly or leaked material was used.
-- New dependencies: none.

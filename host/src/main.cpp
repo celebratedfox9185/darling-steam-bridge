@@ -17,21 +17,22 @@
 #include "DarlingSteam/wire.h"
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
-#include <fstream>
 #include <functional>
 #include <iostream>
 #include <mutex>
-#include <netinet/in.h>
 #include <string>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -50,8 +51,16 @@ using GetCallbackFunction = bool (*)(int, void *, int *);
 using FreeCallbackFunction = bool (*)(int);
 using GetCallResultFunction = bool (*)(int, uint64_t, void *, int, int, bool *);
 using IsKnownInterfaceFunction = bool (*)(const char *);
+using GameServerInitFunction = int (*)(uint32_t, uint16_t, uint16_t, uint32_t,
+                                       const char *, const char *, char *);
+using GetHandleFunction = uint64_t (*)();
+using GameServerShutdownFunction = void (*)();
+using GameServerSecureFunction = bool (*)();
 
-// CallbackMsg_t layout used by steamclient.so on Linux.
+// Linux, macOS and FreeBSD build callbacks with VALVE_CALLBACK_PACK_SMALL even
+// in 64-bit processes: fields at 0, 4, 8 and 16, with a total size of 20
+// rather than the natural 24 bytes.
+#pragma pack(push, 4)
 struct CallbackMessage
 {
     int user;
@@ -59,6 +68,8 @@ struct CallbackMessage
     uint8_t *param;
     int size;
 };
+#pragma pack(pop)
+static_assert(offsetof(CallbackMessage, size) == 16, "unexpected CallbackMsg_t layout");
 
 uint64_t doubleBits(double value)
 {
@@ -84,6 +95,12 @@ struct SteamLibrary
     FreeCallbackFunction freeCallback = nullptr;
     GetCallResultFunction getCallResult = nullptr;
     IsKnownInterfaceFunction isKnownInterface = nullptr;
+    GameServerInitFunction gameServerInit = nullptr;
+    GetHandleFunction gameServerPipe = nullptr;
+    GetHandleFunction gameServerUser = nullptr;
+    GameServerShutdownFunction gameServerShutdown = nullptr;
+    GameServerSecureFunction gameServerSecure = nullptr;
+    GetHandleFunction gameServerSteamId = nullptr;
 
     ~SteamLibrary()
     {
@@ -120,6 +137,18 @@ struct SteamLibrary
         freeCallback = reinterpret_cast<FreeCallbackFunction>(dlsym(handle, "Steam_FreeLastCallback"));
         getCallResult = reinterpret_cast<GetCallResultFunction>(dlsym(handle, "Steam_GetAPICallResult"));
         isKnownInterface = reinterpret_cast<IsKnownInterfaceFunction>(dlsym(handle, "Steam_IsKnownInterface"));
+        gameServerInit = reinterpret_cast<GameServerInitFunction>(
+            dlsym(handle, "SteamInternal_GameServer_Init_V2"));
+        gameServerPipe = reinterpret_cast<GetHandleFunction>(
+            dlsym(handle, "SteamGameServer_GetHSteamPipe"));
+        gameServerUser = reinterpret_cast<GetHandleFunction>(
+            dlsym(handle, "SteamGameServer_GetHSteamUser"));
+        gameServerShutdown = reinterpret_cast<GameServerShutdownFunction>(
+            dlsym(handle, "SteamGameServer_Shutdown"));
+        gameServerSecure = reinterpret_cast<GameServerSecureFunction>(
+            dlsym(handle, "SteamGameServer_BSecure"));
+        gameServerSteamId = reinterpret_cast<GetHandleFunction>(
+            dlsym(handle, "SteamGameServer_GetSteamID"));
         if (createInterface == nullptr)
         {
             error = "steamclient.so does not export CreateInterface";
@@ -141,9 +170,6 @@ struct Server
     std::mutex mutex;
     SteamLibrary steam;
     std::vector<void *> interfaces;
-    uint64_t token;
-
-    explicit Server(uint64_t tokenValue) : token(tokenValue) {}
 
     void *interfaceFor(uint64_t handle)
     {
@@ -461,6 +487,71 @@ struct Server
                             steam.isKnownInterface(name.c_str()) ? 1u : 0u);
         return response;
     }
+
+    Encoder initGameServer(Decoder &request, bool &ok)
+    {
+        Encoder response;
+        ok = true;
+        uint32_t ip = 0;
+        uint32_t mode = 0;
+        uint16_t gamePort = 0;
+        uint16_t queryPort = 0;
+        std::string version;
+        std::string interfaceVersions;
+        if (!request.getU32(ip) || !request.getU16(gamePort) || !request.getU16(queryPort) ||
+            !request.getU32(mode) || !request.getString(version) ||
+            !request.getString(interfaceVersions))
+        {
+            ok = false;
+            return response;
+        }
+
+        std::lock_guard<std::mutex> lock(mutex);
+        std::string error;
+        if (!steam.ensureLoaded(error) || steam.gameServerInit == nullptr)
+        {
+            response.putU32(2);
+            response.putU64(0);
+            response.putU64(0);
+            response.putString(error.empty() ? "no game server initializer" : error);
+            return response;
+        }
+
+        char errorMessage[1024] = {};
+        uint32_t result = static_cast<uint32_t>(steam.gameServerInit(
+            ip, gamePort, queryPort, mode, version.c_str(), interfaceVersions.c_str(),
+            errorMessage));
+        uint64_t pipe = steam.gameServerPipe != nullptr ? steam.gameServerPipe() : 0;
+        uint64_t user = steam.gameServerUser != nullptr ? steam.gameServerUser() : 0;
+        errorMessage[sizeof(errorMessage) - 1] = '\0';
+        response.putU32(result);
+        response.putU64(pipe);
+        response.putU64(user);
+        response.putString(result == 0 ? "" : errorMessage);
+        return response;
+    }
+
+    Encoder shutdownGameServer(Decoder &, bool &ok)
+    {
+        Encoder response;
+        ok = true;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (steam.gameServerShutdown != nullptr)
+            steam.gameServerShutdown();
+        return response;
+    }
+
+    Encoder gameServerStatus(Decoder &, bool &ok)
+    {
+        Encoder response;
+        ok = true;
+        std::lock_guard<std::mutex> lock(mutex);
+        bool secure = steam.gameServerSecure != nullptr && steam.gameServerSecure();
+        uint64_t steamId = steam.gameServerSteamId != nullptr ? steam.gameServerSteamId() : 0;
+        response.putU8(secure ? 1 : 0);
+        response.putU64(steamId);
+        return response;
+    }
 };
 
 bool readExact(int fd, void *data, size_t size)
@@ -511,11 +602,11 @@ void serveClient(int fd, Server &server)
 
     while (true)
     {
-        uint8_t headerBytes[24];
+        uint8_t headerBytes[16];
         DarlingSteam::Wire::Header header;
         if (!readExact(fd, headerBytes, sizeof(headerBytes)) ||
             !DarlingSteam::Wire::decodeHeader(headerBytes, sizeof(headerBytes), header) ||
-            header.token != server.token || header.size > DarlingSteam::Wire::MaxPayload)
+            header.size > DarlingSteam::Wire::MaxPayload)
             return;
 
         std::vector<uint8_t> payload(header.size);
@@ -547,6 +638,15 @@ void serveClient(int fd, Server &server)
         case Command::CheckInterfaces:
             response = server.checkInterfaces(decoder, ok);
             break;
+        case Command::InitGameServer:
+            response = server.initGameServer(decoder, ok);
+            break;
+        case Command::ShutdownGameServer:
+            response = server.shutdownGameServer(decoder, ok);
+            break;
+        case Command::GameServerStatus:
+            response = server.gameServerStatus(decoder, ok);
+            break;
         case Command::Shutdown:
             return;
         default:
@@ -556,35 +656,65 @@ void serveClient(int fd, Server &server)
         if (!ok)
             return;
 
-        auto replyHeader = DarlingSteam::Wire::encodeHeader(static_cast<Command>(header.command),
-                                                            header.sequence, header.token,
-                                                            static_cast<uint32_t>(response.bytes().size()));
+        auto replyHeader = DarlingSteam::Wire::encodeHeader(
+            static_cast<Command>(header.command), header.sequence,
+            static_cast<uint32_t>(response.bytes().size()));
         if (!writeExact(fd, replyHeader.data(), replyHeader.size()) ||
             (!response.bytes().empty() && !writeExact(fd, response.bytes().data(), response.bytes().size())))
             return;
     }
 }
 
-uint64_t generateToken()
+std::string defaultSocketPath()
 {
-    uint64_t token = 0;
-    std::ifstream random("/dev/urandom", std::ios::binary);
-    random.read(reinterpret_cast<char *>(&token), sizeof(token));
-    if (!random)
-        return 0;
-    return token;
+    if (const char *runtimeDir = getenv("XDG_RUNTIME_DIR"); runtimeDir != nullptr && *runtimeDir != '\0')
+        return std::string(runtimeDir) + "/darling-steam-bridge.sock";
+    return "/tmp/darling-steam-bridge-" + std::to_string(getuid()) + ".sock";
+}
+
+// Darling resolves /Volumes/SystemRoot to the real host root.  The guest's
+// sockaddr_un has only 104 path bytes, so keep the printed path short.
+std::string guestSocketPath(const std::string &hostPath)
+{
+    constexpr const char *systemRoot = "/Volumes/SystemRoot";
+    if (hostPath.rfind(systemRoot, 0) == 0)
+        return hostPath;
+    return std::string(systemRoot) + hostPath;
+}
+
+bool prepareSocketPath(const std::string &path, std::string &error)
+{
+    struct stat info{};
+    if (lstat(path.c_str(), &info) == 0)
+    {
+        if (!S_ISSOCK(info.st_mode) || info.st_uid != geteuid())
+        {
+            error = "refusing to replace " + path + ": not a socket owned by this user";
+            return false;
+        }
+        if (unlink(path.c_str()) < 0)
+        {
+            error = std::string("unlink: ") + strerror(errno);
+            return false;
+        }
+    }
+    else if (errno != ENOENT)
+    {
+        error = std::string("lstat: ") + strerror(errno);
+        return false;
+    }
+    return true;
 }
 
 void usage(const char *program)
 {
-    std::cerr << "usage: " << program << " [--port N] [--token HEX] [--steam PATH]\n";
+    std::cerr << "usage: " << program << " [--socket PATH] [--steam PATH]\n";
 }
 } // namespace
 
 int main(int argc, char **argv)
 {
-    uint16_t port = DarlingSteam::Wire::DefaultPort;
-    uint64_t token = 0;
+    std::string socketPath = defaultSocketPath();
     std::string steamPath;
 
     for (int i = 1; i < argc; ++i)
@@ -595,10 +725,8 @@ int main(int argc, char **argv)
             usage(argv[0]);
             return 0;
         }
-        if (argument == "--port" && i + 1 < argc)
-            port = static_cast<uint16_t>(strtoul(argv[++i], nullptr, 10));
-        else if (argument == "--token" && i + 1 < argc)
-            token = strtoull(argv[++i], nullptr, 0);
+        if (argument == "--socket" && i + 1 < argc)
+            socketPath = argv[++i];
         else if (argument == "--steam" && i + 1 < argc)
             steamPath = argv[++i];
         else
@@ -608,56 +736,50 @@ int main(int argc, char **argv)
         }
     }
 
-    if (token == 0)
-        token = generateToken();
-    if (token == 0)
+    std::string guestPath = guestSocketPath(socketPath);
+    if (socketPath.empty() || socketPath.size() >= sizeof(sockaddr_un::sun_path) ||
+        guestPath.size() >= 104)
     {
-        std::cerr << "steam-bridge: could not generate an authentication token\n";
+        std::cerr << "steam-bridge: socket path is too long or empty\n";
         return 1;
     }
-    // The launcher's environment forwarding is how the guest gets this token.
-    std::cout << "STEAM_BRIDGE_TOKEN=0x" << std::hex << token << std::dec << '\n' << std::flush;
+
+    std::string error;
+    if (!prepareSocketPath(socketPath, error))
+    {
+        std::cerr << "steam-bridge: " << error << '\n';
+        return 1;
+    }
 
     signal(SIGPIPE, SIG_IGN);
-    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
     if (listener < 0)
     {
         perror("socket");
         return 1;
     }
-    int reuse = 1;
-    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
 
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(port);
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) < 0 ||
-        listen(listener, 8) < 0)
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    memcpy(address.sun_path, socketPath.c_str(), socketPath.size() + 1);
+    socklen_t addressLength = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) +
+                                                     socketPath.size() + 1);
+    if (bind(listener, reinterpret_cast<sockaddr *>(&address), addressLength) < 0 ||
+        chmod(socketPath.c_str(), 0600) < 0 || listen(listener, 8) < 0)
     {
-        perror("bind/listen");
+        perror("bind/chmod/listen");
         close(listener);
+        unlink(socketPath.c_str());
         return 1;
     }
 
-    Server server(token);
-    std::string error;
+    Server server;
     if (!steamPath.empty() && !server.steam.load(steamPath, error))
         std::cerr << "steam-bridge: " << error << '\n';
 
-    if (port == 0)
-    {
-        sockaddr_in bound{};
-        socklen_t boundSize = sizeof(bound);
-        if (getsockname(listener, reinterpret_cast<sockaddr *>(&bound), &boundSize) < 0)
-        {
-            perror("getsockname");
-            close(listener);
-            return 1;
-        }
-        port = ntohs(bound.sin_port);
-    }
-    std::cout << "STEAM_BRIDGE_PORT=" << port << '\n' << std::flush;
+    // The launcher forwards host environment variables into the container;
+    // the /Volumes/SystemRoot prefix is the guest spelling of this path.
+    std::cout << "STEAM_BRIDGE_SOCKET=" << guestPath << '\n' << std::flush;
     while (true)
     {
         int client = accept(listener, nullptr, nullptr);
@@ -671,5 +793,6 @@ int main(int argc, char **argv)
         std::thread(serveClient, client, std::ref(server)).detach();
     }
     close(listener);
+    unlink(socketPath.c_str());
     return 1;
 }

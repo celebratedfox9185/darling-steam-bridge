@@ -27,6 +27,9 @@
 #include <unordered_map>
 
 extern "C" void *SteamInternal_CreateInterface(const char *version);
+extern "C" uint64_t SteamGameServer_GetHSteamUser();
+extern "C" void *SteamInternal_FindOrCreateGameServerInterface(uint64_t user,
+                                                              const char *version);
 
 namespace DarlingSteam
 {
@@ -142,6 +145,13 @@ using namespace DarlingSteam;
 #define DEFINE_ACCESSOR(name, version)                                                             \
     void *name() { return SteamInternal_CreateInterface(version); }
 
+#define DEFINE_GAMESERVER_ACCESSOR(name, version)                                                  \
+    void *name()                                                                                   \
+    {                                                                                              \
+        return SteamInternal_FindOrCreateGameServerInterface(SteamGameServer_GetHSteamUser(),      \
+                                                              version);                            \
+    }
+
 DEFINE_ACCESSOR(SteamAPI_SteamUser_v023, "SteamUser023")
 DEFINE_ACCESSOR(SteamAPI_SteamFriends_v018, "SteamFriends018")
 DEFINE_ACCESSOR(SteamAPI_SteamUtils_v011, "SteamUtils011")
@@ -164,8 +174,20 @@ DEFINE_ACCESSOR(SteamAPI_SteamTimeline_v004, "SteamTimeline004")
 DEFINE_ACCESSOR(SteamAPI_SteamVideo_v007, "SteamVideo007")
 DEFINE_ACCESSOR(SteamAPI_SteamParentalSettings_v001, "SteamParentalSettings001")
 DEFINE_ACCESSOR(SteamAPI_SteamRemotePlay_v004, "SteamRemotePlay004")
+DEFINE_GAMESERVER_ACCESSOR(SteamAPI_SteamGameServer_v015, "SteamGameServer015")
+DEFINE_GAMESERVER_ACCESSOR(SteamAPI_SteamGameServerStats_v001, "SteamGameServerStats001")
+DEFINE_GAMESERVER_ACCESSOR(SteamAPI_SteamGameServerUtils_v011, "SteamUtils011")
+DEFINE_GAMESERVER_ACCESSOR(SteamAPI_SteamGameServerNetworking_v006, "SteamNetworking006")
+DEFINE_GAMESERVER_ACCESSOR(SteamAPI_SteamGameServerHTTP_v003, "SteamHTTP003")
+DEFINE_GAMESERVER_ACCESSOR(SteamAPI_SteamGameServerUGC_v021, "SteamUGC021")
+DEFINE_GAMESERVER_ACCESSOR(SteamAPI_SteamGameServerInventory_v003, "SteamInventory003")
+DEFINE_GAMESERVER_ACCESSOR(SteamAPI_SteamGameServerNetworkingMessages_SteamAPI_v002,
+                           "SteamNetworkingMessages002")
+DEFINE_GAMESERVER_ACCESSOR(SteamAPI_SteamGameServerNetworkingSockets_SteamAPI_v013,
+                           "SteamNetworkingSockets013")
 
 #undef DEFINE_ACCESSOR
+#undef DEFINE_GAMESERVER_ACCESSOR
 
 // ISteamClient.  Slot numbers include STEAM_PRIVATE_API members: the macro
 // changes their C++ access, not their position in the vtable.
@@ -211,6 +233,12 @@ void *SteamAPI_ISteamClient_GetISteamUser(void *self, uint32_t user, uint32_t pi
     return interfaceCall(self, user, pipe, version, 5, true);
 }
 
+void *SteamAPI_ISteamClient_GetISteamGameServer(void *self, uint32_t user, uint32_t pipe,
+                                                const char *version)
+{
+    return interfaceCall(self, user, pipe, version, 6, true);
+}
+
 void *SteamAPI_ISteamClient_GetISteamFriends(void *self, uint32_t user, uint32_t pipe,
                                              const char *version)
 {
@@ -244,6 +272,12 @@ void *SteamAPI_ISteamClient_GetISteamUserStats(void *self, uint32_t user, uint32
                                                const char *version)
 {
     return interfaceCall(self, user, pipe, version, 13, true);
+}
+
+void *SteamAPI_ISteamClient_GetISteamGameServerStats(void *self, uint32_t user, uint32_t pipe,
+                                                     const char *version)
+{
+    return interfaceCall(self, user, pipe, version, 14, true);
 }
 
 void *SteamAPI_ISteamClient_GetISteamApps(void *self, uint32_t user, uint32_t pipe,
@@ -891,5 +925,433 @@ const char *SteamAPI_ISteamUserStats_GetAchievementName(void *self, uint32_t ind
     return cachedString(self, 14, stringCall(14, self, integers, {}));
 }
 
-#undef DEFINE_ACCESSOR
+// ISteamGameServer.  Slot 0 is the private InitGameServer() member and slot 33
+// returns SteamIPAddress_t by value, so neither has a flat wrapper here.
+void SteamAPI_ISteamGameServer_SetProduct(void *self, const char *product)
+{
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[0] = 0;
+    buffers[0] = inputString(product);
+    bufferCall(1, self, integers, buffers);
+}
+
+void SteamAPI_ISteamGameServer_SetGameDescription(void *self, const char *description)
+{
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[0] = 0;
+    buffers[0] = inputString(description);
+    bufferCall(2, self, integers, buffers);
+}
+
+void SteamAPI_ISteamGameServer_SetModDir(void *self, const char *modDir)
+{
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[0] = 0;
+    buffers[0] = inputString(modDir);
+    bufferCall(3, self, integers, buffers);
+}
+
+void SteamAPI_ISteamGameServer_SetDedicatedServer(void *self, bool dedicated)
+{
+    scalarCall(4, self, dedicated ? 1 : 0);
+}
+
+void SteamAPI_ISteamGameServer_LogOn(void *self, const char *token)
+{
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[0] = 0;
+    buffers[0] = inputString(token);
+    bufferCall(5, self, integers, buffers);
+}
+
+void SteamAPI_ISteamGameServer_LogOnAnonymous(void *self)
+{
+    scalarCall(6, self);
+}
+
+void SteamAPI_ISteamGameServer_LogOff(void *self)
+{
+    scalarCall(7, self);
+}
+
+bool SteamAPI_ISteamGameServer_BLoggedOn(void *self)
+{
+    return scalarCall(8, self) != 0;
+}
+
+bool SteamAPI_ISteamGameServer_BSecure(void *self)
+{
+    return scalarCall(9, self) != 0;
+}
+
+uint64_t SteamAPI_ISteamGameServer_GetSteamID(void *self)
+{
+    return scalarCall(10, self);
+}
+
+bool SteamAPI_ISteamGameServer_WasRestartRequested(void *self)
+{
+    return scalarCall(11, self) != 0;
+}
+
+void SteamAPI_ISteamGameServer_SetMaxPlayerCount(void *self, int count)
+{
+    scalarCall(12, self, static_cast<uint32_t>(count));
+}
+
+void SteamAPI_ISteamGameServer_SetBotPlayerCount(void *self, int count)
+{
+    scalarCall(13, self, static_cast<uint32_t>(count));
+}
+
+void SteamAPI_ISteamGameServer_SetServerName(void *self, const char *name)
+{
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[0] = 0;
+    buffers[0] = inputString(name);
+    bufferCall(14, self, integers, buffers);
+}
+
+void SteamAPI_ISteamGameServer_SetMapName(void *self, const char *name)
+{
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[0] = 0;
+    buffers[0] = inputString(name);
+    bufferCall(15, self, integers, buffers);
+}
+
+void SteamAPI_ISteamGameServer_SetPasswordProtected(void *self, bool protectedServer)
+{
+    scalarCall(16, self, protectedServer ? 1 : 0);
+}
+
+void SteamAPI_ISteamGameServer_SetSpectatorPort(void *self, uint16_t port)
+{
+    scalarCall(17, self, port);
+}
+
+void SteamAPI_ISteamGameServer_SetSpectatorServerName(void *self, const char *name)
+{
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[0] = 0;
+    buffers[0] = inputString(name);
+    bufferCall(18, self, integers, buffers);
+}
+
+void SteamAPI_ISteamGameServer_ClearAllKeyValues(void *self)
+{
+    scalarCall(19, self);
+}
+
+void SteamAPI_ISteamGameServer_SetKeyValue(void *self, const char *key, const char *value)
+{
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[0] = 0;
+    integers[1] = 0;
+    buffers[0] = inputString(key);
+    buffers[1] = inputString(value);
+    bufferCall(20, self, integers, buffers);
+}
+
+void SteamAPI_ISteamGameServer_SetGameTags(void *self, const char *tags)
+{
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[0] = 0;
+    buffers[0] = inputString(tags);
+    bufferCall(21, self, integers, buffers);
+}
+
+void SteamAPI_ISteamGameServer_SetGameData(void *self, const char *data)
+{
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[0] = 0;
+    buffers[0] = inputString(data);
+    bufferCall(22, self, integers, buffers);
+}
+
+void SteamAPI_ISteamGameServer_SetRegion(void *self, const char *region)
+{
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[0] = 0;
+    buffers[0] = inputString(region);
+    bufferCall(23, self, integers, buffers);
+}
+
+void SteamAPI_ISteamGameServer_SetAdvertiseServerActive(void *self, bool active)
+{
+    scalarCall(24, self, active ? 1 : 0);
+}
+
+uint32_t SteamAPI_ISteamGameServer_GetAuthSessionTicket(void *self, void *ticket, int maxTicket,
+                                                        uint32_t *ticketSize, const void *identity)
+{
+    (void)identity; // The optional networking identity is not marshalled.
+    if (ticket == nullptr || maxTicket <= 0 || ticketSize == nullptr)
+        return 0;
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[1] = static_cast<uint32_t>(maxTicket);
+    buffers[0] = outputBuffer(static_cast<uint32_t>(maxTicket));
+    buffers[2] = outputBuffer(sizeof(uint32_t));
+    uint64_t result = bufferCall(25, self, integers, buffers);
+    memcpy(ticket, buffers[0].data.data(), static_cast<size_t>(maxTicket));
+    memcpy(ticketSize, buffers[2].data.data(), sizeof(uint32_t));
+    return static_cast<uint32_t>(result);
+}
+
+int SteamAPI_ISteamGameServer_BeginAuthSession(void *self, const void *ticket, int ticketSize,
+                                               uint64_t steamId)
+{
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[0] = 0;
+    integers[1] = static_cast<uint32_t>(ticketSize);
+    integers[2] = steamId;
+    buffers[0] = inputBytes(ticket, static_cast<uint32_t>(ticketSize > 0 ? ticketSize : 0));
+    return static_cast<int>(bufferCall(26, self, integers, buffers));
+}
+
+void SteamAPI_ISteamGameServer_EndAuthSession(void *self, uint64_t steamId)
+{
+    scalarCall(27, self, steamId);
+}
+
+void SteamAPI_ISteamGameServer_CancelAuthTicket(void *self, uint32_t ticket)
+{
+    scalarCall(28, self, ticket);
+}
+
+int SteamAPI_ISteamGameServer_UserHasLicenseForApp(void *self, uint64_t steamId, uint32_t appId)
+{
+    return static_cast<int>(scalarCall(29, self, steamId, appId));
+}
+
+bool SteamAPI_ISteamGameServer_RequestUserGroupStatus(void *self, uint64_t user, uint64_t group)
+{
+    return scalarCall(30, self, user, group) != 0;
+}
+
+void SteamAPI_ISteamGameServer_GetGameplayStats(void *self)
+{
+    scalarCall(31, self);
+}
+
+uint64_t SteamAPI_ISteamGameServer_GetServerReputation(void *self)
+{
+    return scalarCall(32, self);
+}
+
+bool SteamAPI_ISteamGameServer_HandleIncomingPacket(void *self, const void *data, int size,
+                                                    uint32_t ip, uint16_t port)
+{
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[0] = 0;
+    integers[1] = static_cast<uint32_t>(size);
+    integers[2] = ip;
+    integers[3] = port;
+    buffers[0] = inputBytes(data, static_cast<uint32_t>(size > 0 ? size : 0));
+    return bufferCall(34, self, integers, buffers) != 0;
+}
+
+int SteamAPI_ISteamGameServer_GetNextOutgoingPacket(void *self, void *out, int maxOut,
+                                                    uint32_t *netAddress, uint16_t *port)
+{
+    if (out == nullptr || maxOut <= 0 || netAddress == nullptr || port == nullptr)
+        return 0;
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[1] = static_cast<uint32_t>(maxOut);
+    buffers[0] = outputBuffer(static_cast<uint32_t>(maxOut));
+    buffers[2] = outputBuffer(sizeof(uint32_t));
+    buffers[3] = outputBuffer(sizeof(uint16_t));
+    int result = static_cast<int>(bufferCall(35, self, integers, buffers));
+    memcpy(out, buffers[0].data.data(), static_cast<size_t>(maxOut));
+    memcpy(netAddress, buffers[2].data.data(), sizeof(uint32_t));
+    memcpy(port, buffers[3].data.data(), sizeof(uint16_t));
+    return result;
+}
+
+uint64_t SteamAPI_ISteamGameServer_AssociateWithClan(void *self, uint64_t clan)
+{
+    return scalarCall(36, self, clan);
+}
+
+uint64_t SteamAPI_ISteamGameServer_ComputeNewPlayerCompatibility(void *self, uint64_t player)
+{
+    return scalarCall(37, self, player);
+}
+
+bool SteamAPI_ISteamGameServer_SendUserConnectAndAuthenticate_DEPRECATED(
+    void *self, uint32_t ip, const void *authBlob, uint32_t authBlobSize, void *steamId)
+{
+    if (steamId == nullptr)
+        return false;
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[0] = ip;
+    integers[2] = authBlobSize;
+    buffers[1] = inputBytes(authBlob, authBlobSize);
+    buffers[3] = outputBuffer(sizeof(uint64_t));
+    bool result = bufferCall(38, self, integers, buffers) != 0;
+    memcpy(steamId, buffers[3].data.data(), sizeof(uint64_t));
+    return result;
+}
+
+uint64_t SteamAPI_ISteamGameServer_CreateUnauthenticatedUserConnection(void *self)
+{
+    return scalarCall(39, self);
+}
+
+void SteamAPI_ISteamGameServer_SendUserDisconnect_DEPRECATED(void *self, uint64_t steamId)
+{
+    scalarCall(40, self, steamId);
+}
+
+bool SteamAPI_ISteamGameServer_BUpdateUserData(void *self, uint64_t steamId, const char *playerName,
+                                               uint32_t score)
+{
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[0] = steamId;
+    integers[2] = score;
+    buffers[1] = inputString(playerName);
+    return bufferCall(41, self, integers, buffers) != 0;
+}
+
+// ISteamGameServerStats.
+uint64_t SteamAPI_ISteamGameServerStats_RequestUserStats(void *self, uint64_t steamId)
+{
+    return scalarCall(0, self, steamId);
+}
+
+bool SteamAPI_ISteamGameServerStats_GetUserStatInt32(void *self, uint64_t steamId,
+                                                     const char *name, int32_t *data)
+{
+    if (data == nullptr)
+        return false;
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[0] = steamId;
+    integers[2] = 0;
+    buffers[1] = inputString(name);
+    buffers[2] = outputBuffer(sizeof(int32_t));
+    bool result = bufferCall(1, self, integers, buffers) != 0;
+    memcpy(data, buffers[2].data.data(), sizeof(int32_t));
+    return result;
+}
+
+bool SteamAPI_ISteamGameServerStats_GetUserStatFloat(void *self, uint64_t steamId,
+                                                     const char *name, float *data)
+{
+    if (data == nullptr)
+        return false;
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[0] = steamId;
+    integers[2] = 0;
+    buffers[1] = inputString(name);
+    buffers[2] = outputBuffer(sizeof(float));
+    bool result = bufferCall(2, self, integers, buffers) != 0;
+    memcpy(data, buffers[2].data.data(), sizeof(float));
+    return result;
+}
+
+bool SteamAPI_ISteamGameServerStats_GetUserAchievement(void *self, uint64_t steamId,
+                                                       const char *name, bool *achieved)
+{
+    if (achieved == nullptr)
+        return false;
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[0] = steamId;
+    integers[2] = 0;
+    buffers[1] = inputString(name);
+    buffers[2] = outputBuffer(sizeof(uint8_t));
+    bool result = bufferCall(3, self, integers, buffers) != 0;
+    uint8_t value = 0;
+    memcpy(&value, buffers[2].data.data(), sizeof(value));
+    *achieved = value != 0;
+    return result;
+}
+
+bool SteamAPI_ISteamGameServerStats_SetUserStatInt32(void *self, uint64_t steamId,
+                                                     const char *name, int32_t data)
+{
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[0] = steamId;
+    integers[2] = static_cast<uint32_t>(data);
+    buffers[1] = inputString(name);
+    return bufferCall(4, self, integers, buffers) != 0;
+}
+
+bool SteamAPI_ISteamGameServerStats_SetUserStatFloat(void *self, uint64_t steamId,
+                                                     const char *name, float data)
+{
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    Wire::FloatArguments floats{};
+    std::array<uint8_t, Wire::MaxIntegerArguments> kinds{};
+    integers[0] = steamId;
+    buffers[1] = inputString(name);
+    memcpy(&floats[0], &data, sizeof(data));
+    for (size_t i = 0; i < kinds.size(); ++i)
+        kinds[i] = buffers[i].kind;
+    return invokeBuffers(5, self, integers, floats, kinds, buffers, false, false).value.integer != 0;
+}
+
+bool SteamAPI_ISteamGameServerStats_UpdateUserAvgRateStat(void *self, uint64_t steamId,
+                                                          const char *name, float count,
+                                                          double sessionLength)
+{
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    Wire::FloatArguments floats{};
+    std::array<uint8_t, Wire::MaxIntegerArguments> kinds{};
+    integers[0] = steamId;
+    buffers[1] = inputString(name);
+    memcpy(&floats[0], &count, sizeof(count));
+    memcpy(&floats[1], &sessionLength, sizeof(sessionLength));
+    for (size_t i = 0; i < kinds.size(); ++i)
+        kinds[i] = buffers[i].kind;
+    return invokeBuffers(6, self, integers, floats, kinds, buffers, false, false).value.integer != 0;
+}
+
+bool SteamAPI_ISteamGameServerStats_SetUserAchievement(void *self, uint64_t steamId,
+                                                       const char *name)
+{
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[0] = steamId;
+    buffers[1] = inputString(name);
+    return bufferCall(7, self, integers, buffers) != 0;
+}
+
+bool SteamAPI_ISteamGameServerStats_ClearUserAchievement(void *self, uint64_t steamId,
+                                                         const char *name)
+{
+    Wire::IntegerArguments integers{};
+    Wire::ArgumentBuffers buffers{};
+    integers[0] = steamId;
+    buffers[1] = inputString(name);
+    return bufferCall(8, self, integers, buffers) != 0;
+}
+
+uint64_t SteamAPI_ISteamGameServerStats_StoreUserStats(void *self, uint64_t steamId)
+{
+    return scalarCall(9, self, steamId);
+}
+
 } // extern "C"
