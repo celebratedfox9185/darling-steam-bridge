@@ -173,8 +173,10 @@ x86_64 and i386 slices.
 ## Security
 
 The helper binds a filesystem Unix socket owned by the invoking user with mode
-0600; there is no TCP listener and no shared secret in the protocol. A stale
-socket path is replaced only if it is already a socket owned by that user.
+0600; it sets a restrictive umask before `bind()` so the socket is never
+created with group or other access, then pins the mode with `fchmod()`. There
+is no TCP listener and no shared secret in the protocol. A stale socket path is
+replaced only if it is already a socket owned by that user.
 
 Any process that can open the socket can drive the host Steam client through
 the helper, so use a private directory if other users on the machine are not

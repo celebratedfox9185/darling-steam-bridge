@@ -706,6 +706,23 @@ bool prepareSocketPath(const std::string &path, std::string &error)
     return true;
 }
 
+// AF_UNIX bind() creates the socket with 0777 masked by the process umask.
+// 0177 makes the initial mode 0600, so the socket is never briefly accessible
+// to group or other users before an explicit chmod.  Restore it immediately
+// after bind; the helper is still single-threaded here.
+class UmaskGuard
+{
+public:
+    explicit UmaskGuard(mode_t mask) : oldMask(umask(mask)) {}
+    ~UmaskGuard() { umask(oldMask); }
+
+    UmaskGuard(const UmaskGuard &) = delete;
+    UmaskGuard &operator=(const UmaskGuard &) = delete;
+
+private:
+    mode_t oldMask;
+};
+
 void usage(const char *program)
 {
     std::cerr << "usage: " << program << " [--socket PATH] [--steam PATH]\n";
@@ -764,10 +781,20 @@ int main(int argc, char **argv)
     memcpy(address.sun_path, socketPath.c_str(), socketPath.size() + 1);
     socklen_t addressLength = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) +
                                                      socketPath.size() + 1);
-    if (bind(listener, reinterpret_cast<sockaddr *>(&address), addressLength) < 0 ||
-        chmod(socketPath.c_str(), 0600) < 0 || listen(listener, 8) < 0)
     {
-        perror("bind/chmod/listen");
+        UmaskGuard guard(0177);
+        if (bind(listener, reinterpret_cast<sockaddr *>(&address), addressLength) < 0)
+        {
+            perror("bind");
+            close(listener);
+            return 1;
+        }
+    }
+    // fchmod pins the mode even on systems that apply a different default to
+    // Unix sockets; it does not reopen the path-based creation race.
+    if (fchmod(listener, 0600) < 0 || listen(listener, 8) < 0)
+    {
+        perror("fchmod/listen");
         close(listener);
         unlink(socketPath.c_str());
         return 1;

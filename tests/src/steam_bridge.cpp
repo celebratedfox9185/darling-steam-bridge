@@ -121,9 +121,15 @@ struct Bridge
         int fds[2];
         if (pipe(fds) < 0)
             return false;
+
+        // Force a permissive inherited umask: the helper must still create a
+        // 0600 socket.  The child keeps this umask until exec; the test process
+        // restores it immediately after fork.
+        mode_t previousUmask = umask(0);
         pid = fork();
         if (pid < 0)
         {
+            umask(previousUmask);
             close(fds[0]);
             close(fds[1]);
             return false;
@@ -137,6 +143,7 @@ struct Bridge
                   static_cast<char *>(nullptr));
             _exit(127);
         }
+        umask(previousUmask);
         close(fds[1]);
         output = fds[0];
 
